@@ -1,0 +1,374 @@
+/* =========================================
+   DOM REFS
+========================================= */
+const img             = document.getElementById('cameraStream');
+const streamOverlay   = document.getElementById('streamOverlay');
+const streamError     = document.getElementById('streamError');
+const noUrlOverlay    = document.getElementById('noUrlOverlay');
+const overlayStatus   = document.getElementById('overlayStatus');
+const overlayHint     = document.getElementById('overlayHint');
+const liveLabel       = document.getElementById('liveLabel');
+const liveIndicator   = document.getElementById('liveIndicator');
+const statusText      = document.getElementById('statusText');
+const feedSourceLabel = document.getElementById('feedSourceLabel');
+const errorMsg        = document.getElementById('errorMsg');
+const errorSub        = document.getElementById('errorSub');
+
+/* =========================================
+   STATE MACHINE
+   States: 'init' | 'connecting' | 'live' | 'error' | 'no-url'
+========================================= */
+let currentState  = 'init';
+let retryCount    = 0;
+let retryTimer    = null;
+let loadTimeout   = null;
+let isAdmin       = false;
+
+const LOAD_TIMEOUT_MS  = 14000;
+const MAX_AUTO_RETRIES = 6;
+const FAST_RETRY_MS    = 2000;
+const SLOW_RETRY_MS    = 6000;
+
+function hideAllOverlays() {
+    streamOverlay.style.display = 'none';
+    streamError.style.display   = 'none';
+    noUrlOverlay.style.display  = 'none';
+    img.style.opacity           = '0';
+}
+
+function setState(state, detail) {
+    currentState = state;
+    hideAllOverlays();
+
+    if (state === 'no-url') {
+        noUrlOverlay.style.display = 'flex';
+        document.getElementById('noUrlSub').innerHTML = isAdmin
+            ? 'Open ⚙ Settings and enter your Cloudflare Tunnel base URL.'
+            : 'Ask your admin to set <code>TUNNEL_URL</code> in Railway Variables.';
+        document.getElementById('openSettingsFromFeed').style.display = isAdmin ? 'inline-block' : 'none';
+        setIndicator('offline', 'OFFLINE');
+        setStatCard('OFFLINE', 'status-offline');
+        feedSourceLabel.textContent = 'NOT CONFIGURED';
+    }
+
+    else if (state === 'connecting') {
+        streamOverlay.style.display = 'flex';
+        overlayStatus.textContent = retryCount > 0
+            ? `RECONNECTING… (${retryCount}/${MAX_AUTO_RETRIES})`
+            : 'CONNECTING TO FEED…';
+        overlayHint.textContent = retryCount > 0
+            ? `Stream dropped — retrying in ${retryCount <= 3 ? FAST_RETRY_MS/1000 : SLOW_RETRY_MS/1000}s`
+            : 'Routing through server proxy';
+        setIndicator('connecting', 'CONNECTING');
+        setStatCard('CONNECTING', 'status-connecting');
+    }
+
+    else if (state === 'live') {
+        img.style.opacity = '1';
+        setIndicator('live', 'LIVE');
+        setStatCard('ONLINE', 'status-live');
+        retryCount = 0;
+    }
+
+    else if (state === 'error') {
+        streamError.style.display = 'flex';
+        errorMsg.textContent = detail?.msg  || 'STREAM UNAVAILABLE';
+        errorSub.textContent = detail?.hint || 'Check your tunnel is running and the URL is correct.';
+        setIndicator('error', 'ERROR');
+        setStatCard('OFFLINE', 'status-offline');
+    }
+}
+
+function setIndicator(cls, label) {
+    liveIndicator.className = `camera-live status-${cls}`;
+    liveLabel.textContent   = label;
+}
+
+function setStatCard(text, cls) {
+    statusText.textContent = text;
+    statusText.className   = `stat-status ${cls}`;
+}
+
+/* =========================================
+   BOOT — fetch config from server first
+========================================= */
+async function boot() {
+    setState('connecting');
+
+    try {
+        const res  = await fetch('/api/stream-config');
+        const data = await res.json();
+
+        isAdmin = data.is_admin || false;
+
+        // Show admin controls
+        const settingsCamBtn = document.getElementById('settingsCamBtn');
+        if (settingsCamBtn) settingsCamBtn.style.display = isAdmin ? 'inline-block' : 'none';
+        const settingsNavBtn = document.getElementById('settingsNavBtn');
+        // nav btn is already conditionally rendered server-side via Jinja
+
+        if (!data.configured) {
+            setState('no-url');
+            return;
+        }
+
+        // Show truncated URL in footer
+        const tunnel = data.tunnel_url || '';
+        feedSourceLabel.textContent = tunnel.length > 55 ? tunnel.substring(0, 55) + '…' : tunnel;
+
+        // Populate settings modal if admin
+        if (isAdmin && data.tunnel_url) {
+            document.getElementById('streamUrlInput').value = data.tunnel_url;
+            const display = document.getElementById('currentUrlDisplay');
+            if (display) display.textContent = tunnel.length > 45 ? tunnel.substring(0, 45) + '…' : tunnel;
+            const srcEl = document.getElementById('urlSource');
+            if (srcEl) srcEl.textContent = 'Railway env var / runtime override';
+        }
+
+        // Now start streaming via the server proxy (/proxy/stream)
+        loadStream();
+
+    } catch (err) {
+        setState('error', {
+            msg:  'CONFIG FETCH FAILED',
+            hint: `Could not reach /api/stream-config: ${err.message}`,
+        });
+    }
+}
+
+/* =========================================
+   STREAM LOADER — always uses /proxy/stream
+   (same-origin, no CORS, no tunnel URL in browser)
+========================================= */
+function loadStream() {
+    clearTimeout(retryTimer);
+    clearTimeout(loadTimeout);
+
+    setState('connecting');
+
+    // Cache-bust on retry so browser doesn't serve a stale error
+    const src = retryCount > 0
+        ? `/proxy/stream?t=${Date.now()}`
+        : '/proxy/stream';
+
+    img.src = src;
+
+    loadTimeout = setTimeout(() => {
+        if (currentState === 'connecting') {
+            handleStreamDrop('STREAM TIMEOUT', 'No data from tunnel after 14 s — is it still running?');
+        }
+    }, LOAD_TIMEOUT_MS);
+}
+
+function handleStreamDrop(msg, hint) {
+    clearTimeout(loadTimeout);
+    img.src = ''; // cancel request
+
+    retryCount++;
+
+    if (retryCount > MAX_AUTO_RETRIES) {
+        setState('error', { msg, hint });
+        return;
+    }
+
+    setState('connecting');
+
+    const delay = retryCount <= 3 ? FAST_RETRY_MS : SLOW_RETRY_MS;
+    retryTimer  = setTimeout(loadStream, delay);
+}
+
+/* =========================================
+   IMAGE EVENTS
+   MJPEG: onload fires when the first frame byte arrives,
+   meaning data IS flowing. onerror fires on refused / 502 / 503.
+========================================= */
+img.addEventListener('load', () => {
+    clearTimeout(loadTimeout);
+    if (currentState !== 'live') setState('live');
+});
+
+img.addEventListener('error', () => {
+    clearTimeout(loadTimeout);
+    if (currentState === 'no-url') return;
+    handleStreamDrop('STREAM UNAVAILABLE', 'Proxy returned an error — tunnel may be offline.');
+});
+
+/* =========================================
+   RETRY BUTTON
+========================================= */
+document.getElementById('retryBtn').addEventListener('click', () => {
+    retryCount = 0;
+    loadStream();
+});
+
+document.getElementById('openSettingsFromFeed').addEventListener('click', () => {
+    openSettings();
+});
+
+/* =========================================
+   SETTINGS MODAL  (admin only)
+========================================= */
+const settingsOverlay   = document.getElementById('settingsOverlay');
+const streamUrlInput    = document.getElementById('streamUrlInput');
+const currentUrlDisplay = document.getElementById('currentUrlDisplay');
+const testResult        = document.getElementById('testResult');
+
+function openSettings() {
+    if (!isAdmin) return;
+    testResult.style.display = 'none';
+    settingsOverlay.style.display = 'flex';
+    streamUrlInput.focus();
+}
+
+function closeSettings() {
+    settingsOverlay.style.display = 'none';
+}
+
+const settingsNavBtn = document.getElementById('settingsNavBtn');
+if (settingsNavBtn) {
+    settingsNavBtn.addEventListener('click', (e) => { e.preventDefault(); openSettings(); });
+}
+
+const settingsCamBtn = document.getElementById('settingsCamBtn');
+if (settingsCamBtn) {
+    settingsCamBtn.addEventListener('click', () => openSettings());
+}
+
+document.getElementById('closeSettings').addEventListener('click', closeSettings);
+settingsOverlay.addEventListener('click', (e) => {
+    if (e.target === settingsOverlay) closeSettings();
+});
+
+/* SAVE — posts to /api/stream-config (admin-only route on server) */
+document.getElementById('saveStreamBtn').addEventListener('click', async () => {
+    const url = streamUrlInput.value.trim().replace(/\/+$/, '');
+
+    if (!url) { showTestResult('error', '⚠ Enter a URL first'); return; }
+
+    try { new URL(url); }
+    catch { showTestResult('error', '⚠ Invalid URL format'); return; }
+
+    showTestResult('testing', '◌ Saving…');
+
+    try {
+        const res  = await fetch('/api/stream-config', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify({ tunnel_url: url }),
+        });
+        const data = await res.json();
+
+        if (!res.ok) {
+            showTestResult('error', `⚠ ${data.error || 'Save failed'}`);
+            return;
+        }
+
+        if (currentUrlDisplay) {
+            currentUrlDisplay.textContent = url.length > 45 ? url.substring(0, 45) + '…' : url;
+        }
+        feedSourceLabel.textContent = url.length > 55 ? url.substring(0, 55) + '…' : url;
+
+        showTestResult('success', '✓ Saved! Reconnecting stream…');
+        retryCount = 0;
+
+        setTimeout(() => {
+            closeSettings();
+            loadStream();
+        }, 700);
+
+    } catch (err) {
+        showTestResult('error', `⚠ Network error: ${err.message}`);
+    }
+});
+
+/* TEST — asks the server to health-check the tunnel, avoids CORS entirely */
+document.getElementById('testStreamBtn').addEventListener('click', async () => {
+    const url = streamUrlInput.value.trim().replace(/\/+$/, '');
+    if (!url) { showTestResult('error', '⚠ Enter a URL first'); return; }
+
+    // Save temp, test, then report
+    showTestResult('testing', '◌ Testing via server…');
+
+    try {
+        // Save temporarily so /api/stream-health uses the new URL
+        await fetch('/api/stream-config', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify({ tunnel_url: url }),
+        });
+
+        const res  = await fetch('/api/stream-health');
+        const data = await res.json();
+
+        if (data.ok) {
+            showTestResult('success', '✓ Stream is reachable and returning data!');
+        } else {
+            const reasons = {
+                not_configured: 'URL not configured on server',
+                timeout:        'Tunnel timed out (6 s) — is it running?',
+            };
+            const hint = reasons[data.reason] || `Server got: ${data.reason}`;
+            showTestResult('error', `⚠ ${hint}`);
+        }
+    } catch (err) {
+        showTestResult('error', `⚠ ${err.message}`);
+    }
+});
+
+function showTestResult(type, msg) {
+    testResult.style.display = 'block';
+    testResult.className     = `test-result test-${type}`;
+    testResult.textContent   = msg;
+}
+
+streamUrlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('saveStreamBtn').click();
+});
+
+/* =========================================
+   CLOCK
+========================================= */
+function updateClock() {
+    const now = new Date();
+    document.getElementById('clock').innerText = now.toLocaleTimeString();
+    document.getElementById('date').innerText  = now.toDateString();
+}
+setInterval(updateClock, 1000);
+updateClock();
+
+/* =========================================
+   FULLSCREEN
+========================================= */
+const cameraFeed    = document.getElementById('cameraFeed');
+const fullscreenBtn = document.getElementById('fullscreenBtn');
+const exitBtn       = document.getElementById('exitFullscreenBtn');
+
+fullscreenBtn.addEventListener('click', () => cameraFeed.requestFullscreen?.());
+cameraFeed.addEventListener('click',   () => {
+    if (!document.fullscreenElement) cameraFeed.requestFullscreen?.();
+});
+exitBtn.addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+});
+document.addEventListener('fullscreenchange', () => {
+    exitBtn.style.display = document.fullscreenElement ? 'flex' : 'none';
+});
+
+/* =========================================
+   RECENT LOGS CLICK
+========================================= */
+document.querySelector('.logs-card').addEventListener('click', () => {
+    window.location.href = '/logs';
+});
+
+/* =========================================
+   LOGOUT
+========================================= */
+document.querySelector('.logout-btn').addEventListener('click', () => {
+    window.location.href = '/login';
+});
+
+/* =========================================
+   START
+========================================= */
+boot();
